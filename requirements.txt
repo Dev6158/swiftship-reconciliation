@@ -1,4 +1,5 @@
-pandas>=2.2.0
-streamlit>=1.38.0
-plotly>=5.22.0
-pytest>=8.0.0
+# Pinned compatible versions verified against Python 3.12.13
+pandas==3.1.2
+streamlit==1.69.0
+plotly==7.3.0
+pytest==9.2.0

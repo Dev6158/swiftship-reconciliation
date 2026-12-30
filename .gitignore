@@ -1,37 +1,35 @@
 # Python
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
 .pytest_cache/
 .mypy_cache/
-.ruff_cache/
 
 # Virtual environments
 .venv/
 venv/
-env/
 
-# Secrets
+# Local databases & runtime artifacts
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+tmp_uploads/
+reports/
+
+# Secrets & environment (keep .env.example committed)
 .env
 .env.*
 !.env.example
 .streamlit/secrets.toml
+*.pem
+*.key
 
-# Databases
-*.db
-*.sqlite
-*.sqlite3
-*.db-journal
-
-# Logs and temporary files
-*.log
-logs/
-tmp/
-temp/
-uploads/
-.cache/
-
-# OS and editors
+# OS / editor
 .DS_Store
-.idea/
 .vscode/
+.idea/

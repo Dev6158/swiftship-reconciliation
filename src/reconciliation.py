@@ -531,15 +531,28 @@ def run_reconciliation(
                         )
                     )
 
-        # Persist idempotently
+        # Persist idempotently; tag origin so simulation resets only remove simulated exceptions.
+        sim_order_ids = {
+            r["order_id"] for r in orders_rows if "data_origin" in r.keys() and r["data_origin"] == "SIMULATED"
+        }
+        sim_invoice_ids = {
+            r["invoice_id"] for r in invoices_rows if "data_origin" in r.keys() and r["data_origin"] == "SIMULATED"
+        }
         for exc in exceptions:
+            is_sim = (
+                (exc.order_id is not None and exc.order_id in sim_order_ids)
+                or (exc.order_id is not None and exc.order_id.startswith("ORD-SIM-"))
+                or (exc.invoice_id is not None and exc.invoice_id in sim_invoice_ids)
+                or any(src.startswith(("SIM-", "ERP-SIM-", "TRK-SIM-", "BIL-SIM-")) for src in exc.source_record_ids)
+            )
+            exc_origin = "SIMULATED" if is_sim else "SEED"
             conn.execute(
                 """
                 INSERT OR IGNORE INTO exceptions (
                     exception_id, run_id, category, subcategory, severity,
                     order_id, invoice_id, source_record_ids, financial_impact_usd,
-                    rule_id, explanation, metadata_json, detected_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    rule_id, explanation, metadata_json, detected_at, data_origin
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     exc.exception_id,
@@ -555,6 +568,7 @@ def run_reconciliation(
                     exc.explanation,
                     canonical_json(exc.metadata),
                     exc.detected_at,
+                    exc_origin,
                 ),
             )
 

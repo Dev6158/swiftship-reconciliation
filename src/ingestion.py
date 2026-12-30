@@ -34,6 +34,11 @@ from src.validation import (
 )
 
 
+ALLOWED_RAW_TABLES: frozenset[str] = frozenset(
+    {"raw_orders", "raw_tracking_events", "raw_invoices"}
+)
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -47,6 +52,8 @@ def _quarantine(
     raw_payload: Mapping[str, Any],
     failure_reason: str,
     quarantined_at: str,
+    data_origin: str = "SEED",
+    simulation_id: str | None = None,
 ) -> bool:
     """Insert a quarantine record idempotently; returns True if newly inserted."""
     payload_str = canonical_json(raw_payload)
@@ -57,8 +64,9 @@ def _quarantine(
         """
         INSERT OR IGNORE INTO quarantine (
             quarantine_id, run_id, source_table, source_record_id,
-            raw_payload, failure_reason, quarantined_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            raw_payload, failure_reason, quarantined_at,
+            status, data_origin, simulation_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?)
         """,
         (
             q_id,
@@ -68,6 +76,8 @@ def _quarantine(
             payload_str,
             failure_reason,
             quarantined_at,
+            data_origin,
+            simulation_id,
         ),
     )
     return cursor.rowcount > 0
@@ -82,31 +92,64 @@ def _record_raw(
     source_timestamp: str | None,
     raw_payload: Mapping[str, Any],
     ingested_at: str,
+    data_origin: str = "SEED",
+    simulation_id: str | None = None,
 ) -> bool:
     """Insert immutable raw record; increments duplicate_count if already seen."""
+    if table not in ALLOWED_RAW_TABLES:
+        raise ValueError(f"Disallowed raw table identifier: {table}")
     idem_key = compute_idempotency_key(table, raw_payload)
     raw_id = compute_deterministic_id("RAW", table, idem_key)
     payload_str = canonical_json(raw_payload)
+    if table == "raw_orders":
+        cursor = conn.execute(
+            """
+            INSERT OR IGNORE INTO raw_orders (
+                raw_id, run_id, source_record_id, idempotency_key,
+                raw_payload, source_timestamp, ingested_at, duplicate_count,
+                data_origin, simulation_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            """,
+            (raw_id, run_id, source_record_id, idem_key, payload_str, source_timestamp, ingested_at, data_origin, simulation_id),
+        )
+        if cursor.rowcount == 0:
+            conn.execute(
+                "UPDATE raw_orders SET duplicate_count = duplicate_count + 1 WHERE idempotency_key = ?",
+                (idem_key,),
+            )
+            return False
+        return True
+    if table == "raw_tracking_events":
+        cursor = conn.execute(
+            """
+            INSERT OR IGNORE INTO raw_tracking_events (
+                raw_id, run_id, source_record_id, idempotency_key,
+                raw_payload, source_timestamp, ingested_at, duplicate_count,
+                data_origin, simulation_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            """,
+            (raw_id, run_id, source_record_id, idem_key, payload_str, source_timestamp, ingested_at, data_origin, simulation_id),
+        )
+        if cursor.rowcount == 0:
+            conn.execute(
+                "UPDATE raw_tracking_events SET duplicate_count = duplicate_count + 1 WHERE idempotency_key = ?",
+                (idem_key,),
+            )
+            return False
+        return True
     cursor = conn.execute(
-        f"""
-        INSERT OR IGNORE INTO {table} (
+        """
+        INSERT OR IGNORE INTO raw_invoices (
             raw_id, run_id, source_record_id, idempotency_key,
-            raw_payload, source_timestamp, ingested_at, duplicate_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+            raw_payload, source_timestamp, ingested_at, duplicate_count,
+            data_origin, simulation_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
         """,
-        (
-            raw_id,
-            run_id,
-            source_record_id,
-            idem_key,
-            payload_str,
-            source_timestamp,
-            ingested_at,
-        ),
+        (raw_id, run_id, source_record_id, idem_key, payload_str, source_timestamp, ingested_at, data_origin, simulation_id),
     )
     if cursor.rowcount == 0:
         conn.execute(
-            f"UPDATE {table} SET duplicate_count = duplicate_count + 1 WHERE idempotency_key = ?",
+            "UPDATE raw_invoices SET duplicate_count = duplicate_count + 1 WHERE idempotency_key = ?",
             (idem_key,),
         )
         return False
@@ -147,8 +190,13 @@ def ingest_batches(
     erp_records: list[dict[str, Any]],
     tracking_records: list[dict[str, Any]],
     invoice_records: list[dict[str, Any]],
+    *,
+    data_origin: str = "SEED",
+    simulation_id: str | None = None,
 ) -> dict[str, Any]:
     """Run idempotent ingestion for all three source systems."""
+    if data_origin not in {"SEED", "SIMULATED", "REPROCESSED"}:
+        raise ValueError(f"Invalid data_origin: {data_origin}")
     init_db(config.db_path)
     run_id = f"RUN-{uuid4().hex[:12].upper()}"
     started_at = config.as_of.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -167,10 +215,10 @@ def ingest_batches(
     with get_connection(config.db_path) as conn:
         conn.execute(
             """
-            INSERT INTO ingestion_runs (run_id, started_at, seed, status)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO ingestion_runs (run_id, started_at, seed, status, data_origin, simulation_id)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (run_id, started_at, config.seed, "RUNNING"),
+            (run_id, started_at, config.seed, "RUNNING", data_origin, simulation_id),
         )
 
         # 1. ERP orders
@@ -190,6 +238,8 @@ def ingest_batches(
                 source_timestamp=src_ts,
                 raw_payload=raw,
                 ingested_at=started_at,
+                data_origin=data_origin,
+                simulation_id=simulation_id,
             )
             if not is_new_raw:
                 if is_intra_batch_dup and _quarantine(
@@ -200,6 +250,8 @@ def ingest_batches(
                     raw_payload=raw,
                     failure_reason="duplicate_erp_exact",
                     quarantined_at=started_at,
+                    data_origin=data_origin,
+                    simulation_id=simulation_id,
                 ):
                     stats["quarantined_new"] += 1
                 continue
@@ -215,6 +267,8 @@ def ingest_batches(
                     raw_payload=raw,
                     failure_reason=error or "invalid_erp_order",
                     quarantined_at=started_at,
+                    data_origin=data_origin,
+                    simulation_id=simulation_id,
                 ):
                     stats["quarantined_new"] += 1
                 continue
@@ -224,7 +278,6 @@ def ingest_batches(
                 (order.order_id,),
             ).fetchone()
             if existing is not None:
-                # Same order_id with different payload hash -> conflicting duplicate
                 if _quarantine(
                     conn,
                     run_id=run_id,
@@ -236,6 +289,8 @@ def ingest_batches(
                         f"already loaded from {existing['source_record_id']}"
                     ),
                     quarantined_at=started_at,
+                    data_origin=data_origin,
+                    simulation_id=simulation_id,
                 ):
                     stats["quarantined_new"] += 1
                 continue
@@ -245,8 +300,9 @@ def ingest_batches(
                 INSERT INTO orders (
                     order_id, source_record_id, customer_id, customer_tier,
                     carrier_code, origin, destination, order_status,
-                    promised_delivery_at, contracted_charge_usd, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    promised_delivery_at, contracted_charge_usd, created_at,
+                    data_origin, simulation_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     order.order_id,
@@ -260,6 +316,8 @@ def ingest_batches(
                     order.promised_delivery_at,
                     f"{order.contracted_charge_usd:.2f}",
                     order.created_at,
+                    data_origin,
+                    simulation_id,
                 ),
             )
             stats["orders_normalized_new"] += 1
@@ -281,6 +339,8 @@ def ingest_batches(
                 source_timestamp=src_ts,
                 raw_payload=raw,
                 ingested_at=started_at,
+                data_origin=data_origin,
+                simulation_id=simulation_id,
             )
             if not is_new_raw:
                 if is_intra_batch_dup and _quarantine(
@@ -291,6 +351,8 @@ def ingest_batches(
                     raw_payload=raw,
                     failure_reason="duplicate_tracking_webhook_exact",
                     quarantined_at=started_at,
+                    data_origin=data_origin,
+                    simulation_id=simulation_id,
                 ):
                     stats["quarantined_new"] += 1
                 continue
@@ -306,6 +368,8 @@ def ingest_batches(
                     raw_payload=raw,
                     failure_reason=error or "invalid_tracking_event",
                     quarantined_at=started_at,
+                    data_origin=data_origin,
+                    simulation_id=simulation_id,
                 ):
                     stats["quarantined_new"] += 1
                 continue
@@ -314,8 +378,9 @@ def ingest_batches(
                 """
                 INSERT OR IGNORE INTO tracking_events (
                     event_id, source_record_id, order_id, event_status,
-                    event_timestamp, location, ingested_at, is_out_of_order
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                    event_timestamp, location, ingested_at, is_out_of_order,
+                    data_origin, simulation_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     event.event_id,
@@ -325,6 +390,8 @@ def ingest_batches(
                     event.event_timestamp,
                     event.location,
                     event.ingested_at,
+                    data_origin,
+                    simulation_id,
                 ),
             )
             if cursor.rowcount == 0:
@@ -336,6 +403,8 @@ def ingest_batches(
                     raw_payload=raw,
                     failure_reason=f"duplicate_tracking_event_id: {event.event_id}",
                     quarantined_at=started_at,
+                    data_origin=data_origin,
+                    simulation_id=simulation_id,
                 ):
                     stats["quarantined_new"] += 1
             else:
@@ -360,6 +429,8 @@ def ingest_batches(
                 source_timestamp=src_ts,
                 raw_payload=raw,
                 ingested_at=started_at,
+                data_origin=data_origin,
+                simulation_id=simulation_id,
             )
             if not is_new_raw:
                 if is_intra_batch_dup and _quarantine(
@@ -370,6 +441,8 @@ def ingest_batches(
                     raw_payload=raw,
                     failure_reason="duplicate_invoice_payload_exact",
                     quarantined_at=started_at,
+                    data_origin=data_origin,
+                    simulation_id=simulation_id,
                 ):
                     stats["quarantined_new"] += 1
                 continue
@@ -385,6 +458,8 @@ def ingest_batches(
                     raw_payload=raw,
                     failure_reason=error or "invalid_invoice",
                     quarantined_at=started_at,
+                    data_origin=data_origin,
+                    simulation_id=simulation_id,
                 ):
                     stats["quarantined_new"] += 1
                 continue
@@ -394,8 +469,9 @@ def ingest_batches(
                 INSERT OR IGNORE INTO invoices (
                     invoice_id, source_record_id, order_id, invoice_number,
                     record_type, billed_amount_raw, currency, fx_rate_to_usd,
-                    billed_amount_usd, issued_at, invoice_status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    billed_amount_usd, issued_at, invoice_status,
+                    data_origin, simulation_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     invoice.invoice_id,
@@ -409,6 +485,8 @@ def ingest_batches(
                     f"{invoice.billed_amount_usd:.2f}",
                     invoice.issued_at,
                     invoice.invoice_status,
+                    data_origin,
+                    simulation_id,
                 ),
             )
             if cursor.rowcount == 0:
@@ -420,6 +498,8 @@ def ingest_batches(
                     raw_payload=raw,
                     failure_reason=f"duplicate_invoice_id: {invoice.invoice_id}",
                     quarantined_at=started_at,
+                    data_origin=data_origin,
+                    simulation_id=simulation_id,
                 ):
                     stats["quarantined_new"] += 1
             else:

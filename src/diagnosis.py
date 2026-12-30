@@ -201,12 +201,21 @@ def verify_text_against_db(db_path: Path, text: str) -> GroundingResult:
             r[0] for r in conn.execute("SELECT invoice_number FROM invoices").fetchall()
         }
         valid_amounts: set[str] = set()
-        for table, col in (
+        allowed_amount_sources: tuple[tuple[str, str], ...] = (
             ("orders", "contracted_charge_usd"),
             ("invoices", "billed_amount_usd"),
             ("exceptions", "financial_impact_usd"),
-        ):
-            for r in conn.execute(f"SELECT {col} FROM {table}").fetchall():
+        )
+        for table, col in allowed_amount_sources:
+            if table == "orders" and col == "contracted_charge_usd":
+                rows = conn.execute("SELECT contracted_charge_usd FROM orders").fetchall()
+            elif table == "invoices" and col == "billed_amount_usd":
+                rows = conn.execute("SELECT billed_amount_usd FROM invoices").fetchall()
+            elif table == "exceptions" and col == "financial_impact_usd":
+                rows = conn.execute("SELECT financial_impact_usd FROM exceptions").fetchall()
+            else:
+                raise ValueError(f"Unsupported amount source: {table}.{col}")
+            for r in rows:
                 val = Decimal(r[0])
                 valid_amounts.add(f"{val:,.2f}")
                 valid_amounts.add(f"{val:.2f}")
