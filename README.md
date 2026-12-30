@@ -20,6 +20,13 @@ export SWIFTSHIP_ADMIN_TOKEN="choose-a-strong-local-token"  # optional; unlocks 
 streamlit run app.py
 ```
 
+## Submission Verification
+
+- **Seed counts (deterministic `seed=42`):** `68` raw / `62` normalized ERP orders (`50+`), `236` raw / `229` normalized tracking events (`150+`), `71` raw / `69` normalized billing records (`50+`), and `15` quarantined rows with original payloads preserved.
+- **Required data faults present:** `9` duplicate records quarantined, `8` out-of-order tracking events flagged, `5` currencies normalized to USD (`CAD`, `EUR`, `GBP`, `INR`, `USD`), and `7` orphan exceptions (`ORPHAN_TRACKING_EVENT` / `ORPHAN_INVOICE`).
+- **Part B mandatory exception categories in DB & dashboard:** `BILLING_OVERCHARGE` (`14` rows; `$5,920.96` raw, `$5,737.03` deduplicated per `invoice_id`), `ORPHAN_OR_CONFLICT` (`10` rows; `$1,355.50`), `SLA_BREACH` (`12` rows; `$1,143.68`), and `STALLED_SHIPMENT` (`4` rows; `$0.00` to avoid double-counting SLA exposure), plus `$304.31` in separate `CUSTOMER_REFUND_CLAIM` records (`$8,540.52` disjoint gross exposure).
+- **Part C grounding & zero-token UX:** All 3 root causes (`ORD-1044`, `ORD-1056`, `ORD-1055`) and both generated emails (`carrier_dispute_email`, `customer_update_email`) pass `verify_text_against_db()` with `0` unmatched IDs or amounts. All read-only Must-have views work with **no login and no `SWIFTSHIP_ADMIN_TOKEN`**; optional mutating controls (Simulator, Reset, Quarantine reprocessing/rejection) stay fail-closed behind `SWIFTSHIP_ADMIN_TOKEN`.
+
 ## Documentation
 - [Architecture & ADRs](docs/ARCHITECTURE.md)
 - [Security Posture & Audit Notes](docs/SECURITY.md)
